@@ -1,15 +1,12 @@
-# Terraform state 
-terraform.tfstate
-terraform.tfstate.backup
+# Terraform state (contiene la clave privada generada)
+terraform.tfstate*
 
 # Variables sensibles
 terraform.tfvars
 
 # Archivos temporales
 .terraform/
-.terraform.lock.hcl
 
-my-ec2-key.pem
-terraform.tfstate*
-
+# Claves y entorno
+*.pem
 .env

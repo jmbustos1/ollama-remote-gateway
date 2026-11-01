@@ -3,7 +3,7 @@ version: '3.8'
 services:
 
   golang-tcp-server:
-
+    image: ${ECR_IMAGE}  # rendered by deploy.sh
     container_name: cursor-golang-container
     ports:
       - "8100:8080"

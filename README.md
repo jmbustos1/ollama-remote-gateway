@@ -47,13 +47,51 @@ This project allows you to offload the execution of LLM prompts to a **remote ma
 - **Ollama:** Local LLM server.
 - **LLM model:** Any model supported by Ollama (e.g. `deepseek-coder`).
 - **Docker:** Used to deploy the EC2 gateway if desired.
-- **Golang / Nginx:** Optional lightweight backend for request proxying.
+- **Golang:** Lightweight HTTP reverse proxy (`main.go`) running in Docker on the EC2.
+- **Terraform + AWS CLI:** Provision the EC2, security group, IAM role, ECR repo and SSM agent.
+
+---
+
+## 🔀 How the traffic flows
+
+```
+Laptop ──HTTP :8100──► EC2 [Go proxy :8100 → 172.17.0.1:1234] ──reverse SSH tunnel──► GPU machine [Ollama :11434]
+```
+
+1. The GPU machine opens an outbound SSH connection to the EC2 with `-R`, so port `1234` on the EC2 forwards to `localhost:11434` (Ollama) on the GPU machine.
+2. The Go proxy (Docker container, host port `8100`) forwards every request to `172.17.0.1:1234`, i.e. the tunnel end on the EC2 host. `GatewayPorts yes` is needed so the tunnel listens beyond loopback and the container can reach it.
+3. The security group only opens `22`, `443` and `8100`, so clients talk to `http://<EC2_PUBLIC_IP>:8100`.
 
 ---
 
 ## 🚀 Installation
 
-### 🖥️ Remote GPU Machine
+### ☁️ 1. Provision the EC2 gateway
+
+```
+cp .env.example .env            # fill AWS_ACCOUNT_ID
+cd terraform
+terraform apply                 # needs vpc_id in terraform.tfvars
+
+# Extract the generated SSH key
+terraform output -raw ssh_private_key > my-ec2-key.pem
+chmod 400 my-ec2-key.pem
+
+terraform output -raw ec2_public_ip
+terraform output -raw ec2_instance_id   # put it in .env as EC2_INSTANCE_ID
+```
+
+Debug the bootstrap from inside the instance with `sudo cat /var/log/cloud-init-output.log`.
+
+### 🐳 2. Deploy the proxy
+
+```
+source .env && ./deploy.sh
+```
+
+Builds the image, pushes it to ECR and runs `docker compose up` on the EC2 through SSM. For local testing use `docker compose -f docker-compose-local.yml up --build`.
+
+### 🖥️ 3. Remote GPU Machine
 
 ```
 # Install Ollama
@@ -66,16 +104,11 @@ OLLAMA_HOST=0.0.0.0 ollama serve
 ollama run deepseek-coder:6.7b --keepalive=-1m
 ```
 
-### 🔁 Tunnel via EC2 (from remote GPU machine)
+### 🛠️ 4. EC2 Gateway Setup
 
 ```
-# Create reverse SSH tunnel to EC2 (acts as gateway)
-ssh -i ~/.ssh/ec2-ssh-cursor.pem -N -R 0.0.0.0:1234:localhost:11434 ubuntu@<EC2_PUBLIC_IP>
-```
+ssh -i my-ec2-key.pem ubuntu@<EC2_PUBLIC_IP>
 
-### 🛠️ EC2 Gateway Setup
-
-```
 # Enable GatewayPorts
 sudo nano /etc/ssh/sshd_config
 
@@ -86,6 +119,15 @@ GatewayPorts yes
 sudo systemctl restart sshd
 ```
 
+### 🔁 5. Open the tunnel (from the GPU machine)
+
+```
+# Copy my-ec2-key.pem to the GPU machine first
+ssh -i my-ec2-key.pem -N -R 0.0.0.0:1234:localhost:11434 ubuntu@<EC2_PUBLIC_IP>
+```
+
+The tunnel lives as long as this command runs; reopen it after a disconnect.
+
 **Test the tunnel on EC2:**
 
 ```
@@ -95,13 +137,26 @@ curl http://localhost:1234/api/generate -H "Content-Type: application/json" -d '
 }'
 ```
 
-🔧 You can dockerize this gateway setup using `docker-compose`.
-
 ## 💻 Working Machine (Your Laptop)
 
 ```
-curl http://<EC2_PUBLIC_IP>:1234/api/generate -H "Content-Type: application/json" -d '{
+nc -v <EC2_PUBLIC_IP> 8100   # port reachable?
+
+curl http://<EC2_PUBLIC_IP>:8100/api/generate -H "Content-Type: application/json" -d '{
   "model": "deepseek-coder:6.7b",
   "prompt": "escribe una función en python que sume dos números"
 }'
+```
+
+---
+
+## 🧹 Teardown
+
+ECR repos with images block `terraform destroy`, so empty it first:
+
+```
+aws ecr list-images --repository-name ec2-cursor --query 'imageIds[*]' --output json \
+  | jq -c '.[]' | while read img; do aws ecr batch-delete-image --repository-name ec2-cursor --image-ids "$img"; done
+
+cd terraform && terraform destroy
 ```
